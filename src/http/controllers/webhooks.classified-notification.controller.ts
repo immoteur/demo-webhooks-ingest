@@ -35,7 +35,8 @@ export function createImmoteurClassifiedNotificationWebhookController(
       });
 
       if (!ingested.ok) {
-        req.log?.error({ err: ingested.error }, 'failed to store webhook event');
+        if (res.locals.notificationAccess) res.locals.notificationFailure = 'storage';
+        else req.log?.error({ err: ingested.error }, 'failed to store webhook event');
         res.status(ingested.statusCode ?? 500).json({ ok: false });
         return;
       }
@@ -53,12 +54,18 @@ export function createImmoteurClassifiedNotificationWebhookController(
 
         const upsert = await upsertClassified(dto);
         if (!upsert.ok) {
-          req.log?.error({ err: upsert.error }, 'failed to upsert classifieds row');
+          if (res.locals.notificationAccess) res.locals.notificationFailure = 'upsert';
+          else req.log?.error({ err: upsert.error }, 'failed to upsert classifieds row');
           res.status(503).json({ ok: false });
           return;
         }
       }
 
+      if (res.locals.notificationAccess) {
+        if (ingested.parsed === null) res.locals.notificationFailure = 'validation';
+        else if (ingested.storage?.reason === 'unavailable')
+          res.locals.notificationFailure = 'storage';
+      }
       res.status(200).json({ ok: true, duplicate: ingested.duplicate, ...ingested.storage });
     },
   );

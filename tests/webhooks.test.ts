@@ -7,7 +7,7 @@ import { migrate } from 'drizzle-orm/node-postgres/migrator';
 import express, { type Express } from 'express';
 import pino from 'pino';
 import request from 'supertest';
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { Classified, ClassifiedsExport } from '@immoteur/openapi-zod';
 
@@ -155,6 +155,11 @@ describe('webhook ingestion', () => {
 
     await migrate(db, { migrationsFolder: path.join(process.cwd(), 'src', 'db', 'migrations') });
 
+    const requestLogger = pino(
+      { level: 'info' },
+      { write: (line) => diagnostics.push(JSON.parse(line) as Record<string, unknown>) },
+    );
+    vi.doMock('../src/logger.js', () => ({ logger: requestLogger }));
     const { createApp } = await import('../src/server.js');
     const { DemoStorage } = await import('../src/modules/retention/demo-storage.js');
     // These cases prove explicit persistence; the default sample contract is tested separately.
@@ -171,10 +176,6 @@ describe('webhook ingestion', () => {
       storage: persistentStorage,
       classifiedsExportStorageMode: 'metadata-only',
     });
-    const requestLogger = pino(
-      { level: 'info' },
-      { write: (line) => diagnostics.push(JSON.parse(line) as Record<string, unknown>) },
-    );
     diagnosticApp = express();
     diagnosticApp.use((req, _res, next) => {
       req.log = requestLogger;
@@ -192,8 +193,285 @@ describe('webhook ingestion', () => {
   });
 
   afterAll(async () => {
+    vi.doUnmock('../src/logger.js');
     await pool.end();
     await container.stop();
+  });
+
+  describe('notification access', () => {
+    const route = '/webhooks/classified-notification';
+    const requestId = 'c41f78f0-7242-48c6-b2e1-15f17579be9f';
+
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
+
+    it.each([99, 100, 250])('measures a successful %i ms delivery', async (ms) => {
+      // Given
+      const { createApp } = await import('../src/server.js');
+      const receiver = createApp({ storage: persistentStorage });
+      let elapsed = 0;
+      vi.spyOn(performance, 'now').mockImplementation(() => elapsed);
+      const canPersist = persistentStorage.canPersist.bind(persistentStorage);
+      vi.spyOn(persistentStorage, 'canPersist').mockImplementation(async () => {
+        elapsed = ms;
+        return canPersist();
+      });
+
+      // When
+      const response = await request(receiver)
+        .post(route + '?private=secret-sentinel')
+        .set('X-Request-ID', requestId)
+        .set('Authorization', 'secret-sentinel')
+        .set('Cookie', 'private=secret-sentinel')
+        .send(classifiedNotificationExample);
+      const records = diagnostics.slice();
+      const metrics = await request(receiver).get('/metrics');
+
+      // Then
+      expect(response.status).toBe(200);
+      expect(response.headers['x-request-id']).toBe(requestId);
+      expect(response.body).toMatchObject({ ok: true, duplicate: false });
+      await expect(db.select().from(webhookEvents)).resolves.toHaveLength(1);
+      expect(records).toHaveLength(ms < 100 ? 0 : 1);
+      if (ms >= 100) {
+        expect(records[0]).toEqual({
+          level: 40,
+          time: expect.any(Number),
+          pid: process.pid,
+          hostname: expect.any(String),
+          msg: 'notification access',
+          requestId,
+          method: 'POST',
+          route,
+          status: 200,
+          durationMs: ms,
+          reason: 'slow',
+        });
+      }
+      expect(metrics.text).toContain('demo_ingest_notification_requests_total{status="200"} 1\n');
+      expect(metrics.text).toContain(
+        `demo_ingest_notification_duration_seconds_total{status="200"} ${ms / 1000}\n`,
+      );
+      expect(metrics.text).toContain('demo_ingest_accepted_total ');
+    });
+
+    it('exposes only the nine fixed statuses for both notification counters', async () => {
+      // Given
+      const { createApp } = await import('../src/server.js');
+      const receiver = createApp({ storage: persistentStorage });
+      const statuses = ['200', '400', '403', '413', '429', '500', '503', 'other', 'aborted'];
+
+      // When
+      const metrics = await request(receiver).get('/metrics');
+
+      // Then
+      const series = metrics.text
+        .split('\n')
+        .filter((line) => line.startsWith('demo_ingest_notification_'));
+      expect(series.sort()).toEqual(
+        statuses
+          .flatMap((status) => [
+            `demo_ingest_notification_requests_total{status="${status}"} 0`,
+            `demo_ingest_notification_duration_seconds_total{status="${status}"} 0`,
+          ])
+          .sort(),
+      );
+    });
+
+    it.each(['{secret-sentinel', '{"private":"secret-sentinel"}'])(
+      'reports invalid payloads acknowledged with 200',
+      async (body) => {
+        // Given
+        const { createApp } = await import('../src/server.js');
+        const receiver = createApp({ storage: persistentStorage });
+        vi.spyOn(performance, 'now').mockReturnValue(0);
+
+        // When
+        const response = await request(receiver).post(route).type('json').send(body);
+        const records = diagnostics.slice();
+        const metrics = await request(receiver).get('/metrics');
+
+        // Then
+        expect(response.status).toBe(200);
+        expect(response.body.ok).toBe(true);
+        expect(records).toHaveLength(1);
+        expect(records[0]).toMatchObject({ status: 200, reason: 'validation', durationMs: 0 });
+        expect(JSON.stringify(records)).not.toContain('secret-sentinel');
+        expect(metrics.text).toContain('demo_ingest_notification_requests_total{status="200"} 1\n');
+      },
+    );
+
+    it.each(['unavailable', 'rate-limit'] as const)(
+      'distinguishes a sample skipped for %s',
+      async (reason) => {
+        // Given
+        const { createApp } = await import('../src/server.js');
+        const { DemoStorage } = await import('../src/modules/retention/demo-storage.js');
+        const storage = new DemoStorage({ ...persistentStorage.settings, mode: 'sample' });
+        vi.spyOn(storage, 'record').mockResolvedValue({
+          storage: 'skipped',
+          reason,
+          storedItems: 0,
+        });
+        vi.spyOn(performance, 'now').mockReturnValue(0);
+        const receiver = createApp({ storage });
+
+        // When
+        const response = await request(receiver).post(route).send(classifiedNotificationExample);
+
+        // Then
+        expect(response.status).toBe(200);
+        expect(response.body).toMatchObject({ ok: true, storage: 'skipped', reason });
+        expect(diagnostics).toHaveLength(reason === 'unavailable' ? 1 : 0);
+        if (reason === 'unavailable')
+          expect(diagnostics[0]).toMatchObject({ status: 200, reason: 'storage' });
+      },
+    );
+
+    it('counts a busy receiver rejection before parsing the ninth notification', async () => {
+      // Given
+      const { createApp } = await import('../src/server.js');
+      const receiver = createApp({ storage: persistentStorage });
+      let release!: (available: boolean) => void;
+      const pending = new Promise<boolean>((resolve) => {
+        release = resolve;
+      });
+      const persist = vi.spyOn(persistentStorage, 'canPersist').mockReturnValue(pending);
+      const held = Promise.all(
+        Array.from({ length: 8 }, () => request(receiver).post(route).send({})),
+      );
+
+      try {
+        await vi.waitFor(() => expect(persist).toHaveBeenCalledTimes(8));
+
+        // When
+        const response = await request(receiver).post(route).send({ private: 'secret-sentinel' });
+        const records = diagnostics.slice();
+        const metrics = await request(receiver).get('/metrics');
+
+        // Then
+        expect(response.status).toBe(429);
+        expect(response.headers['retry-after']).toBe('1');
+        expect(records).toHaveLength(1);
+        expect(records[0]).toMatchObject({ status: 429, reason: 'http_status' });
+        expect(metrics.text).toContain('demo_ingest_notification_requests_total{status="429"} 1\n');
+      } finally {
+        release(false);
+        await held;
+      }
+    });
+
+    it.each([
+      [403, 'http_status'],
+      [413, 'http_status'],
+      [503, 'storage'],
+      [500, 'unhandled'],
+    ] as const)('reports a redacted %i once', async (status, reason) => {
+      // Given
+      const { createApp } = await import('../src/server.js');
+      const receiver = createApp({
+        storage: persistentStorage,
+        webhookAllowedIp: status === 403 ? '192.0.2.1' : undefined,
+      });
+      // Exercise unavailable storage and an unexpected backend exception without taking PostgreSQL down.
+      if (status === 503) vi.spyOn(persistentStorage, 'canPersist').mockResolvedValue(false);
+      if (status === 500)
+        vi.spyOn(persistentStorage, 'canPersist').mockRejectedValue(new Error('secret-sentinel'));
+
+      // When
+      const response = await request(receiver)
+        .post(route + '?private=secret-sentinel')
+        .set('X-Request-ID', 'secret-sentinel')
+        .set('X-Private', 'secret-sentinel')
+        .send({ private: status === 413 ? 'x'.repeat(10 * 1024 * 1024) : 'secret-sentinel' });
+      const records = diagnostics.slice();
+      const metrics = await request(receiver).get('/metrics');
+
+      // Then
+      expect(response.status).toBe(status);
+      expect(response.headers['x-request-id']).toMatch(/^[a-f0-9-]{36}$/);
+      expect(records).toHaveLength(1);
+      expect(records[0]).toEqual({
+        level: status >= 500 ? 50 : 40,
+        time: expect.any(Number),
+        pid: process.pid,
+        hostname: expect.any(String),
+        msg: 'notification access',
+        requestId: response.headers['x-request-id'],
+        method: 'POST',
+        route,
+        status,
+        durationMs: expect.any(Number),
+        reason,
+      });
+      expect(metrics.text).toContain(
+        `demo_ingest_notification_requests_total{status="${status}"} 1\n`,
+      );
+      expect(metrics.text).toContain(
+        `demo_ingest_notification_duration_seconds_total{status="${status}"} `,
+      );
+    });
+
+    it('counts an interrupted response once without logging request details', async () => {
+      // Given
+      const { createApp } = await import('../src/server.js');
+      const receiver = createApp({ storage: persistentStorage });
+      const server = receiver.listen(0);
+      const closed = new Promise<void>((resolve) => {
+        server.once('request', (_req, res) => {
+          res.once('close', resolve);
+          res.destroy();
+        });
+      });
+
+      // When
+      try {
+        await expect(
+          request(server).post(route).send({ private: 'secret-sentinel' }),
+        ).rejects.toMatchObject({ code: 'ECONNRESET' });
+        await closed;
+      } finally {
+        server.close();
+      }
+      const records = diagnostics.slice();
+      const metrics = await request(receiver).get('/metrics');
+
+      // Then
+      expect(records).toHaveLength(1);
+      expect(records[0]).toMatchObject({
+        reason: 'aborted',
+        status: null,
+        requestId: expect.stringMatching(/^[a-f0-9-]{36}$/),
+      });
+      expect(JSON.stringify(records)).not.toContain('secret-sentinel');
+      expect(metrics.text).toContain(
+        'demo_ingest_notification_requests_total{status="aborted"} 1\n',
+      );
+      expect(metrics.text).toContain(
+        'demo_ingest_notification_duration_seconds_total{status="aborted"} ',
+      );
+    });
+
+    it.each([route + '-single', route + '-batch', '/webhooks/classifieds-export', route])(
+      'preserves other access logs for %s',
+      async (path) => {
+        // Given
+        const client = request(app);
+
+        // When
+        const result = await (path === route ? client.get(path) : client.post(path).send({}));
+
+        // Then
+        expect(diagnostics).toContainEqual(
+          expect.objectContaining({
+            msg: 'request completed',
+            req: expect.objectContaining({ url: path }),
+            res: expect.objectContaining({ statusCode: result.status }),
+          }),
+        );
+      },
+    );
   });
 
   it.each([1, 10])('accepts a batch of %i distinct classifieds', async (count) => {
