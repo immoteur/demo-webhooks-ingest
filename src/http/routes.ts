@@ -16,7 +16,11 @@ export type WebhookRouteOptions = {
   storage?: DemoStorage;
 };
 
-export function registerRoutes(app: Express, options?: WebhookRouteOptions): void {
+export function registerRoutes(
+  app: Express,
+  notificationMetrics: () => string,
+  options?: WebhookRouteOptions,
+): void {
   const storage = options?.storage ?? new DemoStorage();
   app.use(createRootController());
   app.use(createHealthController());
@@ -24,7 +28,9 @@ export function registerRoutes(app: Express, options?: WebhookRouteOptions): voi
     res.status(storage.ready ? 200 : 503).json({ ready: storage.ready }),
   );
   app.get('/metrics', (_req, res) =>
-    res.set('Content-Type', 'text/plain; version=0.0.4; charset=utf-8').send(storage.metrics()),
+    res
+      .set('Content-Type', 'text/plain; version=0.0.4; charset=utf-8')
+      .send(storage.metrics() + notificationMetrics()),
   );
 
   if (options?.webhookAllowedIp) {
