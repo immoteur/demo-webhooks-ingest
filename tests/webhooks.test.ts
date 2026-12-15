@@ -323,9 +323,16 @@ describe('webhook ingestion', () => {
         // Then
         expect(response.status).toBe(200);
         expect(response.body).toMatchObject({ ok: true, storage: 'skipped', reason });
+        expect(response.headers['x-request-id']).toMatch(
+          /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+        );
         expect(diagnostics).toHaveLength(reason === 'unavailable' ? 1 : 0);
         if (reason === 'unavailable')
-          expect(diagnostics[0]).toMatchObject({ status: 200, reason: 'storage' });
+          expect(diagnostics[0]).toMatchObject({
+            status: 200,
+            reason: 'storage',
+            requestId: response.headers['x-request-id'],
+          });
       },
     );
 
